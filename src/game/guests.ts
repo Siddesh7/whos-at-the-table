@@ -1,7 +1,11 @@
 export type GuestId = "paaji" | "ngozi" | "hamish" | "khalid" | "dolly" | "mick";
 
+import type { AccentId } from "./accent";
+
 export type Guest = {
   id: GuestId;
+  /** Accent the judge listens for */
+  accent: AccentId;
   name: string;
   from: string;
   blurb: string;
@@ -18,6 +22,7 @@ export type Guest = {
 export const GUESTS: Guest[] = [
   {
     id: "paaji",
+    accent: "indian",
     name: "Harpreet Paaji",
     from: "Punjab, India",
     blurb: "Runs the best dhaba in town",
@@ -30,6 +35,7 @@ export const GUESTS: Guest[] = [
   },
   {
     id: "ngozi",
+    accent: "african",
     name: "Auntie Ngozi",
     from: "Lagos, Nigeria",
     blurb: "Her jollof has won three family arguments",
@@ -42,6 +48,7 @@ export const GUESTS: Guest[] = [
   },
   {
     id: "hamish",
+    accent: "scotland",
     name: "Hamish",
     from: "Glasgow, Scotland",
     blurb: "Plays the bagpipes at every birthday",
@@ -54,6 +61,7 @@ export const GUESTS: Guest[] = [
   },
   {
     id: "khalid",
+    accent: "arabic",
     name: "Khalid",
     from: "Dubai, UAE",
     blurb: "Knows the best shawarma spot in every city",
@@ -66,6 +74,7 @@ export const GUESTS: Guest[] = [
   },
   {
     id: "dolly",
+    accent: "us",
     name: "Dolly",
     from: "Texas, USA",
     blurb: "Line-dancing champion three years running",
@@ -78,6 +87,7 @@ export const GUESTS: Guest[] = [
   },
   {
     id: "mick",
+    accent: "australia",
     name: "Mick",
     from: "Sydney, Australia",
     blurb: "Surfs before breakfast, every single day",

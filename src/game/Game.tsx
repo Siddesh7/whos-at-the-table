@@ -3,7 +3,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { GUESTS, shuffled, type Guest } from "./guests";
 import { GuestArt, type Mood } from "./GuestArt";
-import { PASS_SCORE, score as judge } from "./judge";
+import { ACCENT_NAMES, ACCENT_PASS, Recorder, judgeAccent, loadJudge, type AccentResult } from "./accent";
+import { WORDS_PASS, score as judge } from "./judge";
 import { getEar, say, type Ear } from "./speech";
 
 type Phase =
@@ -12,6 +13,7 @@ type Phase =
   | "sit"
   | "ready"
   | "listening"
+  | "judging"
   | "pass"
   | "fail"
   | "giveup"
@@ -87,8 +89,13 @@ export default function Game() {
   const [served, setServed] = useState(0);
   const [heard, setHeard] = useState("");
   const [lastScore, setLastScore] = useState<number | null>(null);
+  const [result, setResult] = useState<{ accent: number; words: number | null; sounded: string; tip: string } | null>(null);
+  const [level, setLevel] = useState(0);
+  const [judgeReady, setJudgeReady] = useState(false);
+  const recRef = useRef<Recorder | null>(null);
   const [notice, setNotice] = useState("");
   const [ear, setEar] = useState<Ear | null | "loading">("loading");
+  const [canRecord, setCanRecord] = useState(true);
   const [copied, setCopied] = useState(false);
 
   const guest = order[idx];
@@ -116,7 +123,8 @@ export default function Game() {
 
   useEffect(() => {
     let alive = true;
-    getEar().then((e) => alive && setEar(e));
+    setEar(getEar());
+    setCanRecord(Recorder.supported());
     try {
       window.speechSynthesis?.getVoices();
     } catch {
@@ -177,7 +185,13 @@ export default function Game() {
   }, [phase, screen, idx, order.length, guest, ms]);
 
   const start = () => {
-    setOrder(shuffled(GUESTS));
+    loadJudge()
+      .then(() => setJudgeReady(true))
+      .catch(() => setNotice("Couldn't load the accent judge. Check your connection and reload."));
+    const pick = /[?&]guests=([a-z,]+)/.exec(window.location.search)?.[1]?.split(",");
+    const fixed = pick?.map((id) => GUESTS.find((g) => g.id === id)).filter((g): g is Guest => !!g);
+    setOrder(fixed?.length ? fixed : shuffled(GUESTS));
+    setResult(null);
     setIdx(0);
     setTries(TRIES);
     setPoints(0);
@@ -190,17 +204,26 @@ export default function Game() {
     setPhase("enter");
   };
 
-  const finishAttempt = (text: string) => {
-    setHeard(text);
-    if (!text.trim()) {
-      setNotice("Didn't catch anything. Try again, a little louder.");
+  const finishAttempt = (text: string | null, acc: AccentResult | null) => {
+    if (!acc) {
+      setNotice("Didn't catch that. Try again, a little louder and closer to the mic.");
       setPhase("ready");
       return;
     }
-    const s = judge(guest.line, text);
-    setLastScore(s);
-    if (s >= PASS_SCORE) {
-      setPoints((p) => p + POINTS[TRIES - triesRef.current]);
+    const words = text === null ? null : judge(guest.line, text);
+    const p = acc.probs[guest.accent];
+    const accentPct = Math.round(p * 100);
+    const wordsOk = words === null || words >= WORDS_PASS;
+    const accentOk = p >= ACCENT_PASS;
+    const sounded = ACCENT_NAMES[acc.top];
+    let tip = "";
+    if (!wordsOk) tip = "Say the actual line, word for word!";
+    else if (!accentOk && acc.top === guest.accent) tip = "Close! Lay the accent on thicker.";
+    else if (!accentOk) tip = `That sounded more ${sounded} than ${ACCENT_NAMES[guest.accent]}.`;
+    setResult({ accent: accentPct, words, sounded, tip });
+    setLastScore(accentPct);
+    if (wordsOk && accentOk) {
+      setPoints((pts) => pts + POINTS[TRIES - triesRef.current]);
       setServed((n) => n + 1);
       setPhase("pass");
     } else {
@@ -211,32 +234,59 @@ export default function Game() {
   };
 
   const listen = () => {
-    if (!ear || ear === "loading") return;
     if (phase === "listening") {
-      ear.stop();
+      recRef.current?.stop();
       return;
     }
-    if (phase !== "ready") return;
+    if (phase !== "ready" || !canRecord) return;
     setNotice("");
     setHeard("");
+    setResult(null);
     setLastScore(null);
     setPhase("listening");
-    ear.start(guest.listenLang, {
-      onPartial: (txt) => setHeard(txt),
-      onFinal: (txt) => finishAttempt(txt),
-      onError: (code) => {
-        if (code === "no-speech" || code === "aborted") {
-          setNotice("Didn't catch anything. Try again, a little louder.");
-        } else if (code === "not-allowed" || code === "not_granted" || code === "service-not-allowed") {
-          setNotice("The microphone is blocked. Allow it in your browser, then tap the mic again.");
-        } else if (code === "dismissed") {
-          setNotice("Tap the mic and allow the microphone to play.");
-        } else {
-          setNotice("Something went wrong with the mic. Try again.");
+
+    // Words: the browser's speech-to-text, if it has one.
+    let transcript = "";
+    let textDone: (t: string | null) => void = () => {};
+    const textPromise = new Promise<string | null>((res) => (textDone = res));
+    const e = ear && ear !== "loading" ? ear : null;
+    if (e) {
+      e.start(guest.listenLang, {
+        onPartial: (t) => {
+          transcript = t;
+          setHeard(t);
+        },
+        onFinal: (t) => textDone((t || transcript).trim() || null),
+        onError: () => textDone(transcript.trim() || null),
+      });
+    } else textDone(null);
+
+    // Accent: the raw audio, judged on this device.
+    const rec = new Recorder();
+    recRef.current = rec;
+    rec
+      .start((rms) => setLevel(rms))
+      .then(async (pcm) => {
+        e?.stop();
+        setLevel(0);
+        setPhase("judging");
+        const text = await Promise.race([textPromise, new Promise<string | null>((r) => setTimeout(() => r(transcript.trim() || null), 2500))]);
+        if (text) setHeard(text);
+        let acc: AccentResult | null = null;
+        try {
+          acc = await judgeAccent(pcm);
+        } catch {
+          setNotice("The accent judge failed to load. Check your connection and try again.");
+          setPhase("ready");
+          return;
         }
+        finishAttempt(text, acc);
+      })
+      .catch(() => {
+        e?.stop();
+        setNotice("The microphone is blocked. Allow it in your browser, then tap the mic again.");
         setPhase("ready");
-      },
-    });
+      });
   };
 
   const skip = () => {
@@ -261,7 +311,7 @@ export default function Game() {
   const atDoor = phase === "enter" || phase === "gone";
   const leaving = phase === "walk-out" || phase === "gone";
   const x = atDoor ? DOOR_X : leaving ? DOOR_X : SEAT_X;
-  const seated = ["sit", "ready", "listening", "pass", "fail", "giveup"].includes(phase);
+  const seated = ["sit", "ready", "listening", "judging", "pass", "fail", "giveup"].includes(phase);
   const walking = phase === "walk-in" || phase === "walk-out";
   const visible = playing && phase !== "gone";
   const doorOpen = playing && phase !== "gone";
@@ -277,7 +327,7 @@ export default function Game() {
       : `transform ${ms(420)}ms ease-out, opacity ${ms(400)}ms`,
   };
 
-  const micReady = ear && ear !== "loading" && (phase === "ready" || phase === "listening");
+  const micReady = canRecord && (phase === "ready" || phase === "listening");
 
   return (
     <main className="game" style={{ ["--walk" as string]: `${ms(500)}ms` }}>
@@ -345,7 +395,7 @@ export default function Game() {
                   <path d="M6 6l12 12M18 6L6 18" />
                 </svg>
               )}
-              {phase === "pass" ? "Nailed it" : "Not quite"} · understood {lastScore}%
+              {phase === "pass" ? `Nailed it · ${lastScore}% ${ACCENT_NAMES[guest.accent]}` : result?.tip.startsWith("Say") ? "Wrong words" : `Sounded ${result?.sounded ?? "off"} · ${lastScore}% ${ACCENT_NAMES[guest.accent]}`}
             </div>
           )}
 
@@ -358,13 +408,13 @@ export default function Game() {
           <div className="intro">
             <h1>Who&apos;s at the Table?</h1>
             <p className="lede">
-              A guest walks in and sits down. Your team has to figure out where they&apos;re from and say their line the way they would. If they understand you, they&apos;re happy. Three tries per guest.
+              A guest walks in and sits down. Your team has to figure out where they&apos;re from and say their line in their accent. The game listens to how you sound, not just the words. Three tries per guest.
             </p>
             <button className="primary" onClick={start} data-testid="start">
               Open the door
             </button>
-            {ear === null && <p className="warn">This browser can&apos;t hear you. Play in Chrome, Edge or Safari with a microphone.</p>}
-            <p className="fine">Gather your friends around one screen. Every guest is drawn with love, so laugh with them, never at them.</p>
+            {!canRecord && <p className="warn">This browser can&apos;t use the microphone. Play in Chrome, Edge or Safari.</p>}
+            <p className="fine">Your voice is judged on your own device and never uploaded. Gather your friends around one screen. Every guest is drawn with love, so laugh with them, never at them.</p>
           </div>
         )}
 
@@ -396,11 +446,18 @@ export default function Game() {
                     {seated ? `“${guest.line}”` : " "}
                   </p>
                   <p className="heard" data-testid="heard">
-                    {phase === "listening" ? heard || "Listening…" : notice || (heard ? `Heard: “${heard}”` : " ")}
+                    {phase === "listening"
+                      ? heard || "Listening… speak now"
+                      : phase === "judging"
+                        ? judgeReady
+                          ? "Hmm, let me listen to that again…"
+                          : "Warming up the accent judge (one-time download)…"
+                        : notice || (result ? `${result.tip || "Accent match"} Accent ${result.accent}%${result.words !== null ? ` · words ${result.words}%` : ""}` : " ")}
                   </p>
                 </div>
                 <div className="mic-wrap">
                   <button
+                    style={{ ["--lvl" as string]: Math.min(1, level * 12).toFixed(2) }}
                     className={`mic ${phase === "listening" ? "on" : ""}`}
                     onClick={listen}
                     disabled={!micReady}
@@ -415,7 +472,7 @@ export default function Game() {
                 </div>
               </div>
             )}
-            {ear === null && <p className="warn">This browser can&apos;t hear you. Play in Chrome, Edge or Safari with a microphone.</p>}
+            {!canRecord && <p className="warn">This browser can&apos;t use the microphone. Play in Chrome, Edge or Safari.</p>}
           </div>
         )}
 

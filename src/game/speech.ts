@@ -1,6 +1,4 @@
-/* Speech input and output, with two back ends:
-   - the browser's Web Speech API (Chrome, Edge, Safari) on a normal website
-   - the Claude artifact runtime's "dictation" capability when hosted as a Claude artifact */
+/* Speech-to-text (to check the words) and text-to-speech (guest replies), via the Web Speech API. */
 
 export type ListenHandlers = {
   onPartial: (text: string) => void;
@@ -9,7 +7,7 @@ export type ListenHandlers = {
 };
 
 export interface Ear {
-  kind: "web" | "claude";
+  kind: "web";
   /** Must be called straight from a click handler. */
   start(lang: string, h: ListenHandlers): void;
   stop(): void;
@@ -77,84 +75,8 @@ function webEar(): Ear | null {
   };
 }
 
-type Dictation = {
-  start(): Promise<unknown>;
-  stop(): Promise<unknown>;
-  onPartial(cb: (e: { text: string }) => void): unknown;
-  onFinal(cb: (e: { text: string }) => void): unknown;
-  onState(cb: (e: { state: string; reason?: string }) => void): unknown;
-};
-
-function claudeEar(d: Dictation): Ear {
-  let h: ListenHandlers | null = null;
-  let finals = "";
-  let partial = "";
-  let silence: ReturnType<typeof setTimeout> | undefined;
-  let cap: ReturnType<typeof setTimeout> | undefined;
-  let active = false;
-  const finish = () => {
-    if (!active) return;
-    active = false;
-    clearTimeout(silence);
-    clearTimeout(cap);
-    const text = (finals + " " + partial).trim();
-    const handlers = h;
-    d.stop().catch(() => {});
-    handlers?.onFinal(text);
-  };
-  d.onPartial(({ text }) => {
-    if (!active) return;
-    partial = text;
-    h?.onPartial((finals + " " + partial).trim());
-    clearTimeout(silence);
-    silence = setTimeout(finish, 2200);
-  });
-  d.onFinal(({ text }) => {
-    if (!active) return;
-    finals = (finals + " " + text).trim();
-    partial = "";
-    h?.onPartial(finals);
-    clearTimeout(silence);
-    silence = setTimeout(finish, 1200);
-  });
-  d.onState(({ state }) => {
-    if (state === "idle" && active) finish();
-  });
-  return {
-    kind: "claude",
-    start(_lang, handlers) {
-      h = handlers;
-      finals = "";
-      partial = "";
-      active = true;
-      d.start().catch((err: { code?: string } | string) => {
-        active = false;
-        const code = typeof err === "string" ? err : err?.code || "error";
-        handlers.onError(code);
-      });
-      cap = setTimeout(finish, 14000);
-    },
-    stop() {
-      finish();
-    },
-  };
-}
-
-/** Resolves the best available ear, or null when this browser can't listen. */
-export async function getEar(): Promise<Ear | null> {
-  if (typeof window === "undefined") return null;
-  const claude = (window as unknown as { claude?: { use(n: string): Promise<unknown> } }).claude;
-  if (claude && typeof claude.use === "function") {
-    try {
-      const d = (await Promise.race([
-        claude.use("dictation"),
-        new Promise((r) => setTimeout(() => r(null), 8000)),
-      ])) as Dictation | null;
-      if (d) return claudeEar(d);
-    } catch {
-      /* fall through */
-    }
-  }
+/** The browser's speech-to-text, used to check the words were said. Null when unsupported. */
+export function getEar(): Ear | null {
   return webEar();
 }
 

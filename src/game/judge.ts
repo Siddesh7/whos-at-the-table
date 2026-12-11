@@ -1,6 +1,7 @@
 /** Scores how much of the target line the recognizer understood, 0-100. */
 
-export const PASS_SCORE = 70;
+/** Words needed (the accent itself is judged in accent.ts). */
+export const WORDS_PASS = 60;
 
 export function words(text: string): string[] {
   return text
