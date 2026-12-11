@@ -1,11 +1,13 @@
 {
-  "name": "table",
+  "name": "whos-at-the-table",
   "version": "0.1.0",
   "private": true,
   "scripts": {
     "dev": "next dev",
     "build": "next build",
-    "start": "next start"
+    "start": "next start",
+    "build:artifact": "node scripts/build-artifact.mjs",
+    "test:e2e": "node tests/e2e.mjs"
   },
   "dependencies": {
     "next": "16.5.1",
@@ -16,6 +18,8 @@
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
+    "esbuild": "^0.28.2",
+    "playwright-core": "^1.63.0",
     "typescript": "^5"
   }
 }
