@@ -3,9 +3,10 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { GUESTS, shuffled, type Guest } from "./guests";
 import { GuestArt, type Mood } from "./GuestArt";
-import { ACCENT_NAMES, ACCENT_PASS, Recorder, judgeAccent, loadJudge, type AccentResult } from "./accent";
+import { ACCENT_NAMES, ACCENT_PASS, Recorder, judgeOnServer, playBack, warmJudge, type AccentId, type AccentResult } from "./accent";
 import { WORDS_PASS, score as judge } from "./judge";
-import { getEar, say, type Ear } from "./speech";
+import { sfx, setMuted } from "./sfx";
+import { say } from "./speech";
 
 type Phase =
   | "enter"
@@ -76,6 +77,67 @@ function AdSlot() {
   );
 }
 
+const ROASTS: Record<AccentId, string> = {
+  indian: "That was pure Bollywood, my friend!",
+  us: "Wait, did a cowboy just walk in?",
+  england: "Very posh. Very wrong.",
+  scotland: "Was that a bagpipe? Try again!",
+  australia: "Crikey, a surfer just showed up!",
+  african: "Ehen, that one came straight from Lagos!",
+  arabic: "Big habibi energy, wrong guest!",
+};
+
+const RANKS = [
+  { min: 1, title: "Accent Legend", line: "Every guest left happy. Book a world tour." },
+  { min: 0.66, title: "Smooth Talker", line: "Most of the room thinks you're a local." },
+  { min: 0.33, title: "Enthusiastic Tourist", line: "You tried. The guests appreciated the effort." },
+  { min: 0, title: "Lost in Translation", line: "The guests are still confused. Rematch?" },
+];
+
+function Flame() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M12 2c1 4 5 6 5 11a5 5 0 0 1-10 0c0-2 1-3.5 2-4.5 0 2 1 3 2 3 0-3-1-6 1-9.5z" fill="#FF8A3D" />
+    </svg>
+  );
+}
+
+function Confetti({ seed }: { seed: number }) {
+  const colors = ["#FFC845", "#FF6B57", "#7FE0B0", "#8FB8FF", "#F08A24", "#FFF4E0"];
+  return (
+    <div className="confetti" key={seed} aria-hidden="true">
+      {Array.from({ length: 36 }, (_, i) => {
+        const x = ((i * 53 + seed * 17) % 100) - 50;
+        const d = 0.9 + ((i * 7) % 10) / 10;
+        return (
+          <span
+            key={i}
+            style={{
+              left: `${50 + x * 0.9}%`,
+              background: colors[i % colors.length],
+              animationDuration: `${d}s`,
+              animationDelay: `${(i % 6) * 0.04}s`,
+              ["--dx" as string]: `${x * 6}px`,
+              ["--rot" as string]: `${(i * 97) % 720}deg`,
+            }}
+          />
+        );
+      })}
+    </div>
+  );
+}
+
+function SpeakerIcon({ off }: { off: boolean }) {
+  return (
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+      <path d="M4 9v6h4l5 4V5L8 9z" fill="currentColor" />
+      {off ? <path d="M17 9l5 6M22 9l-5 6" /> : <path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12" />}
+    </svg>
+  );
+}
+
+type Result = { accent: number; words: number; sounded: AccentId; transcript: string; roast: string; tip: string };
+
 export default function Game() {
   const speed = useSpeed();
   const ms = useCallback((n: number) => Math.round(n / speed), [speed]);
@@ -87,22 +149,25 @@ export default function Game() {
   const [tries, setTries] = useState(TRIES);
   const [points, setPoints] = useState(0);
   const [served, setServed] = useState(0);
-  const [heard, setHeard] = useState("");
-  const [lastScore, setLastScore] = useState<number | null>(null);
-  const [result, setResult] = useState<{ accent: number; words: number | null; sounded: string; tip: string } | null>(null);
-  const [level, setLevel] = useState(0);
-  const [judgeReady, setJudgeReady] = useState(false);
-  const recRef = useRef<Recorder | null>(null);
+  const [streak, setStreak] = useState(0);
+  const [bestStreak, setBestStreak] = useState(0);
+  const [bonus, setBonus] = useState(0);
+  const [result, setResult] = useState<Result | null>(null);
+  const [meter, setMeter] = useState(0);
   const [notice, setNotice] = useState("");
-  const [ear, setEar] = useState<Ear | null | "loading">("loading");
+  const [level, setLevel] = useState(0);
   const [canRecord, setCanRecord] = useState(true);
+  const [muted, setMutedState] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [confetti, setConfetti] = useState(0);
+  const recRef = useRef<Recorder | null>(null);
+  const takeRef = useRef<Float32Array | null>(null);
+  const [hasTake, setHasTake] = useState(false);
 
   const guest = order[idx];
   const triesRef = useRef(tries);
   triesRef.current = tries;
 
-  // Fit the 1280x720 scene to whatever width we have.
   const stageRef = useRef<HTMLDivElement>(null);
   const [k, setK] = useState(0.5);
   const [narrow, setNarrow] = useState(false);
@@ -112,7 +177,6 @@ export default function Game() {
     const fit = () => {
       const n = window.innerWidth < 700;
       setNarrow(n);
-      // On phones we crop to the door-to-table part of the room so the guest stays big.
       setK(el.clientWidth / (n ? VIEW_NARROW.w : 1280));
     };
     const ro = new ResizeObserver(fit);
@@ -122,18 +186,27 @@ export default function Game() {
   }, []);
 
   useEffect(() => {
-    let alive = true;
-    setEar(getEar());
     setCanRecord(Recorder.supported());
     try {
       window.speechSynthesis?.getVoices();
     } catch {
       /* ignore */
     }
-    return () => {
-      alive = false;
-    };
   }, []);
+
+  const toggleMute = () => {
+    setMuted(!muted);
+    setMutedState(!muted);
+    if (muted) sfx.click();
+    else window.speechSynthesis?.cancel();
+  };
+
+  const speak = useCallback(
+    (text: string, lang: string) => {
+      if (!muted) say(text, lang);
+    },
+    [muted],
+  );
 
   // The scripted part of every visit: door, walk, sit, reply, leave.
   useEffect(() => {
@@ -144,91 +217,116 @@ export default function Game() {
     };
     switch (phase) {
       case "enter":
+        sfx.door();
         next("walk-in", 700);
         break;
       case "walk-in":
+        for (let i = 0; i < 8; i++) sfx.step(i);
         next("sit", 2300);
         break;
       case "sit":
         next("ready", 550);
         break;
       case "pass":
-        say(guest.thanks, guest.voiceLang);
-        next("walk-out", 3200);
+        speak(guest.thanks, guest.voiceLang);
+        next("walk-out", 3400);
         break;
       case "fail":
-        t = setTimeout(() => setPhase(triesRef.current > 0 ? "ready" : "giveup"), ms(2000));
+        if (result) speak(result.roast, guest.voiceLang);
+        t = setTimeout(() => setPhase(triesRef.current > 0 ? "ready" : "giveup"), ms(2600));
         break;
       case "giveup":
-        say(guest.goodbye, guest.voiceLang);
+        speak(guest.goodbye, guest.voiceLang);
         next("walk-out", 2600);
         break;
       case "walk-out":
+        for (let i = 0; i < 8; i++) sfx.step(i);
         next("gone", 2400);
         break;
       case "gone":
         t = setTimeout(() => {
           if (idx + 1 >= order.length) {
             setScreen("end");
+            if (served >= order.length / 2) sfx.win();
           } else {
             setIdx((i) => i + 1);
             setTries(TRIES);
-            setHeard("");
-            setLastScore(null);
+            setResult(null);
             setNotice("");
+            setHasTake(false);
             setPhase("enter");
           }
         }, ms(700));
         break;
     }
     return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase, screen, idx, order.length, guest, ms]);
 
   const start = () => {
-    loadJudge()
-      .then(() => setJudgeReady(true))
-      .catch(() => setNotice("Couldn't load the accent judge. Check your connection and reload."));
+    warmJudge();
+    sfx.click();
     const pick = /[?&]guests=([a-z,]+)/.exec(window.location.search)?.[1]?.split(",");
     const fixed = pick?.map((id) => GUESTS.find((g) => g.id === id)).filter((g): g is Guest => !!g);
     setOrder(fixed?.length ? fixed : shuffled(GUESTS));
-    setResult(null);
     setIdx(0);
     setTries(TRIES);
     setPoints(0);
     setServed(0);
-    setHeard("");
-    setLastScore(null);
+    setStreak(0);
+    setBestStreak(0);
+    setResult(null);
     setNotice("");
     setCopied(false);
+    setHasTake(false);
     setScreen("play");
     setPhase("enter");
   };
 
-  const finishAttempt = (text: string | null, acc: AccentResult | null) => {
+  const finishAttempt = (acc: AccentResult | null) => {
     if (!acc) {
       setNotice("Didn't catch that. Try again, a little louder and closer to the mic.");
       setPhase("ready");
       return;
     }
-    const words = text === null ? null : judge(guest.line, text);
-    const p = acc.probs[guest.accent];
+    const words = acc.transcript ? judge(guest.line, acc.transcript) : 0;
+    const p = acc.probs[guest.accent] ?? 0;
     const accentPct = Math.round(p * 100);
-    const wordsOk = words === null || words >= WORDS_PASS;
+    const wordsOk = words >= WORDS_PASS;
     const accentOk = p >= ACCENT_PASS;
-    const sounded = ACCENT_NAMES[acc.top];
+    let roast = guest.confused;
     let tip = "";
-    if (!wordsOk) tip = "Say the actual line, word for word!";
-    else if (!accentOk && acc.top === guest.accent) tip = "Close! Lay the accent on thicker.";
-    else if (!accentOk) tip = `That sounded more ${sounded} than ${ACCENT_NAMES[guest.accent]}.`;
-    setResult({ accent: accentPct, words, sounded, tip });
-    setLastScore(accentPct);
+    if (!wordsOk) {
+      roast = "Those weren't even my words!";
+      tip = "Say the actual line, word for word.";
+    } else if (!accentOk && acc.top === guest.accent) {
+      roast = "Ooh, so close. More flavour!";
+      tip = "Close! Lay the accent on thicker.";
+    } else if (!accentOk) {
+      roast = ROASTS[acc.top];
+      tip = `That sounded more ${ACCENT_NAMES[acc.top]} than ${ACCENT_NAMES[guest.accent]}.`;
+    }
+    setResult({ accent: accentPct, words, sounded: acc.top, transcript: acc.transcript, roast, tip });
+    setMeter(accentPct);
     if (wordsOk && accentOk) {
-      setPoints((pts) => pts + POINTS[TRIES - triesRef.current]);
+      const firstTry = triesRef.current === TRIES;
+      const newStreak = firstTry ? streak + 1 : 0;
+      const extra = newStreak >= 2 ? (newStreak - 1) * 50 : 0;
+      setStreak(newStreak);
+      setBestStreak((b) => Math.max(b, newStreak));
+      setBonus(extra);
+      setPoints((pts) => pts + POINTS[TRIES - triesRef.current] + extra);
       setServed((n) => n + 1);
+      setConfetti((c) => c + 1);
+      sfx.win();
+      if (extra) setTimeout(() => sfx.streak(), 450);
       setPhase("pass");
     } else {
+      setStreak(0);
+      setBonus(0);
       setTries((n) => n - 1);
       triesRef.current -= 1;
+      sfx.lose();
       setPhase("fail");
     }
   };
@@ -240,64 +338,51 @@ export default function Game() {
     }
     if (phase !== "ready" || !canRecord) return;
     setNotice("");
-    setHeard("");
     setResult(null);
-    setLastScore(null);
     setPhase("listening");
-
-    // Words: the browser's speech-to-text, if it has one.
-    let transcript = "";
-    let textDone: (t: string | null) => void = () => {};
-    const textPromise = new Promise<string | null>((res) => (textDone = res));
-    const e = ear && ear !== "loading" ? ear : null;
-    if (e) {
-      e.start(guest.listenLang, {
-        onPartial: (t) => {
-          transcript = t;
-          setHeard(t);
-        },
-        onFinal: (t) => textDone((t || transcript).trim() || null),
-        onError: () => textDone(transcript.trim() || null),
-      });
-    } else textDone(null);
-
-    // Accent: the raw audio, judged on this device.
     const rec = new Recorder();
     recRef.current = rec;
     rec
       .start((rms) => setLevel(rms))
       .then(async (pcm) => {
-        e?.stop();
         setLevel(0);
+        takeRef.current = pcm;
+        setHasTake(true);
+        setMeter(0);
         setPhase("judging");
-        const text = await Promise.race([textPromise, new Promise<string | null>((r) => setTimeout(() => r(transcript.trim() || null), 2500))]);
-        if (text) setHeard(text);
+        sfx.drumroll(3);
         let acc: AccentResult | null = null;
         try {
-          acc = await judgeAccent(pcm);
+          acc = await judgeOnServer(pcm);
         } catch {
-          setNotice("The accent judge failed to load. Check your connection and try again.");
+          setNotice("The judge didn't answer. Check your connection and try again.");
           setPhase("ready");
           return;
         }
-        finishAttempt(text, acc);
+        finishAttempt(acc);
       })
       .catch(() => {
-        e?.stop();
         setNotice("The microphone is blocked. Allow it in your browser, then tap the mic again.");
         setPhase("ready");
       });
+  };
+
+  const replay = () => {
+    if (takeRef.current) playBack(takeRef.current);
   };
 
   const skip = () => {
     if (phase !== "ready") return;
     setTries(0);
     triesRef.current = 0;
+    setStreak(0);
     setPhase("giveup");
   };
 
+  const rank = RANKS.find((r) => served / order.length >= r.min) ?? RANKS[RANKS.length - 1];
+
   const brag = async () => {
-    const text = `We served ${served} of ${order.length} guests at Who's at the Table? and scored ${points}. Bet your crew can't beat that: ${window.location.href.split("#")[0]}`;
+    const text = `We're "${rank.title}" at Who's at the Table? ${served}/${order.length} guests served, ${points} points. Bet your crew can't beat it: ${window.location.href.split(/[?#]/)[0]}`;
     try {
       await navigator.clipboard.writeText(text);
       setCopied(true);
@@ -310,24 +395,24 @@ export default function Game() {
   const playing = screen === "play";
   const atDoor = phase === "enter" || phase === "gone";
   const leaving = phase === "walk-out" || phase === "gone";
-  const x = atDoor ? DOOR_X : leaving ? DOOR_X : SEAT_X;
+  const x = atDoor || leaving ? DOOR_X : SEAT_X;
   const seated = ["sit", "ready", "listening", "judging", "pass", "fail", "giveup"].includes(phase);
   const walking = phase === "walk-in" || phase === "walk-out";
   const visible = playing && phase !== "gone";
   const doorOpen = playing && phase !== "gone";
-  const mood: Mood = phase === "pass" ? "happy" : phase === "fail" ? "confused" : phase === "giveup" ? "happy" : "neutral";
-  const bubble = phase === "pass" ? guest.thanks : phase === "fail" ? guest.confused : phase === "giveup" ? guest.goodbye : "";
+  const mood: Mood = phase === "pass" || phase === "giveup" ? "happy" : phase === "fail" ? "confused" : "neutral";
+  const bubble = phase === "pass" ? guest.thanks : phase === "fail" ? result?.roast || guest.confused : phase === "giveup" ? guest.goodbye : phase === "listening" ? "I'm listening…" : "";
   const walkMs = phase === "walk-out" ? ms(2300) : ms(2200);
+  const react = phase === "pass" ? "cheer" : phase === "fail" ? "puzzled" : phase === "listening" ? "lean" : "";
 
   const guestStyle: React.CSSProperties = {
     transform: `translateX(${x}px) translateY(${seated ? 38 : 0}px) scaleX(${leaving ? -1 : 1})`,
     opacity: visible ? 1 : 0,
-    transition: walking
-      ? `transform ${walkMs}ms linear, opacity ${ms(400)}ms`
-      : `transform ${ms(420)}ms ease-out, opacity ${ms(400)}ms`,
+    transition: walking ? `transform ${walkMs}ms linear, opacity ${ms(400)}ms` : `transform ${ms(420)}ms ease-out, opacity ${ms(400)}ms`,
   };
 
   const micReady = canRecord && (phase === "ready" || phase === "listening");
+  const showMeter = phase === "judging" || ((phase === "pass" || phase === "fail") && result);
 
   return (
     <main className="game" style={{ ["--walk" as string]: `${ms(500)}ms` }}>
@@ -365,10 +450,17 @@ export default function Game() {
           <div className="chair" />
 
           <div className={`guest ${walking ? "walking" : ""}`} style={guestStyle} data-testid="guest" data-phase={phase}>
-            <div className="bob">
+            <div className={`bob ${react}`}>
               <GuestArt id={guest.id} mood={mood} />
             </div>
           </div>
+          {phase === "fail" && (
+            <div className="qmarks" aria-hidden="true">
+              <span>?</span>
+              <span>?</span>
+              <span>?</span>
+            </div>
+          )}
 
           <div className="table-top" />
           <div className="table-front" />
@@ -379,25 +471,35 @@ export default function Game() {
           <div className="plate" />
 
           {bubble && (
-            <div className="bubble" key={phase + idx} data-testid="bubble">
+            <div className={`bubble ${phase === "listening" ? "soft" : ""}`} key={phase + idx + (result?.roast ?? "")} data-testid="bubble">
               {bubble}
             </div>
           )}
 
-          {lastScore !== null && (phase === "pass" || phase === "fail") && (
-            <div className={`verdict ${phase}`} data-testid="verdict">
-              {phase === "pass" ? (
-                <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" aria-hidden="true">
-                  <path d="M5 12l5 5 9-10" />
-                </svg>
-              ) : (
-                <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" aria-hidden="true">
-                  <path d="M6 6l12 12M18 6L6 18" />
-                </svg>
-              )}
-              {phase === "pass" ? `Nailed it · ${lastScore}% ${ACCENT_NAMES[guest.accent]}` : result?.tip.startsWith("Say") ? "Wrong words" : `Sounded ${result?.sounded ?? "off"} · ${lastScore}% ${ACCENT_NAMES[guest.accent]}`}
+          {showMeter && (
+            <div className={`meter ${phase}`} data-testid="meter">
+              <div className="meter-label">
+                <span>Accent-o-meter</span>
+                <strong>{phase === "judging" ? "…" : `${result?.accent ?? 0}% ${ACCENT_NAMES[guest.accent]}`}</strong>
+              </div>
+              <div className="meter-track">
+                <div className={`meter-fill ${phase === "judging" ? "spin" : ""}`} style={{ width: phase === "judging" ? "100%" : `${Math.max(2, meter)}%` }} />
+                <div className="meter-pass" style={{ left: `${ACCENT_PASS * 100}%` }} />
+              </div>
             </div>
           )}
+
+          {(phase === "pass" || phase === "fail") && result && (
+            <div className={`verdict ${phase}`} data-testid="verdict">
+              {phase === "pass" ? `Nailed it · ${result.accent}% ${ACCENT_NAMES[guest.accent]}` : result.words < WORDS_PASS ? "Wrong words" : `Sounded ${ACCENT_NAMES[result.sounded]} · ${result.accent}% ${ACCENT_NAMES[guest.accent]}`}
+            </div>
+          )}
+          {phase === "pass" && bonus > 0 && (
+            <div className="streak-pop" key={"s" + idx}>
+              <Flame /> Streak x{streak} · +{bonus}
+            </div>
+          )}
+          {phase === "pass" && <Confetti seed={confetti} />}
 
           <div className="logo">Who&apos;s at the Table?</div>
         </div>
@@ -408,13 +510,13 @@ export default function Game() {
           <div className="intro">
             <h1>Who&apos;s at the Table?</h1>
             <p className="lede">
-              A guest walks in and sits down. Your team has to figure out where they&apos;re from and say their line in their accent. The game listens to how you sound, not just the words. Three tries per guest.
+              A guest walks in and sits down. Your team has to figure out where they&apos;re from and say their line in their accent. The game listens to how you sound, not just the words. Three tries per guest, and first-try streaks earn bonus points.
             </p>
             <button className="primary" onClick={start} data-testid="start">
               Open the door
             </button>
             {!canRecord && <p className="warn">This browser can&apos;t use the microphone. Play in Chrome, Edge or Safari.</p>}
-            <p className="fine">Your voice is judged on your own device and never uploaded. Gather your friends around one screen. Every guest is drawn with love, so laugh with them, never at them.</p>
+            <p className="fine">Gather your friends around one screen and turn the sound up. Every guest is drawn with love, so laugh with them, never at them.</p>
           </div>
         )}
 
@@ -425,9 +527,17 @@ export default function Game() {
                 Guest {idx + 1} of {order.length}
               </span>
               <Hearts left={tries} />
+              {streak >= 2 && (
+                <span className="streak" data-testid="streak">
+                  <Flame /> x{streak}
+                </span>
+              )}
               <span className="pts" data-testid="points">
                 {points} pts
               </span>
+              <button className="icon" onClick={toggleMute} aria-label={muted ? "Turn sound on" : "Mute"}>
+                <SpeakerIcon off={muted} />
+              </button>
             </div>
 
             {phase === "pass" || phase === "giveup" || phase === "walk-out" || phase === "gone" ? (
@@ -437,6 +547,11 @@ export default function Game() {
                 <span>
                   {guest.from} · {guest.blurb}
                 </span>
+                {hasTake && (
+                  <button className="link left" onClick={replay}>
+                    Hear your winning take
+                  </button>
+                )}
               </div>
             ) : (
               <div className="say">
@@ -447,13 +562,16 @@ export default function Game() {
                   </p>
                   <p className="heard" data-testid="heard">
                     {phase === "listening"
-                      ? heard || "Listening… speak now"
+                      ? "Listening… speak now, then stop talking to finish"
                       : phase === "judging"
-                        ? judgeReady
-                          ? "Hmm, let me listen to that again…"
-                          : "Warming up the accent judge (one-time download)…"
-                        : notice || (result ? `${result.tip || "Accent match"} Accent ${result.accent}%${result.words !== null ? ` · words ${result.words}%` : ""}` : " ")}
+                        ? "The guest is thinking it over…"
+                        : notice || (result ? `${result.tip} ${result.transcript ? `Heard: “${result.transcript}”` : ""}` : " ")}
                   </p>
+                  {hasTake && (phase === "ready" || phase === "fail") && (
+                    <button className="link left" onClick={replay} data-testid="replay">
+                      Hear yourself
+                    </button>
+                  )}
                 </div>
                 <div className="mic-wrap">
                   <button
@@ -461,7 +579,7 @@ export default function Game() {
                     className={`mic ${phase === "listening" ? "on" : ""}`}
                     onClick={listen}
                     disabled={!micReady}
-                    aria-label={phase === "listening" ? "Stop and judge" : "Hold the mic and speak"}
+                    aria-label={phase === "listening" ? "Stop and judge" : "Tap and speak"}
                     data-testid="mic"
                   >
                     <MicIcon />
@@ -478,9 +596,10 @@ export default function Game() {
 
         {screen === "end" && (
           <div className="intro" data-testid="end">
-            <h1>Dinner&apos;s over!</h1>
+            <span className="small">Your team is…</span>
+            <h1>{rank.title}</h1>
             <p className="lede">
-              Your team made <strong>{served}</strong> of {order.length} guests feel at home and scored <strong>{points}</strong> points.
+              {rank.line} You made <strong>{served}</strong> of {order.length} guests feel at home and scored <strong>{points}</strong> points{bestStreak >= 2 ? `, with a best streak of ${bestStreak}` : ""}.
             </p>
             <div className="row">
               <button className="primary" onClick={start}>

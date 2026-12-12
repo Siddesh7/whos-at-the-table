@@ -1,7 +1,5 @@
-/* In-browser accent judge.
-   Model: SpeechBrain CommonAccent ECAPA (Zuluaga-Gomez et al., 2023) exported to ONNX (int8),
-   plus a small logistic-regression head retrained on Speech Accent Archive speakers for this game's guests.
-   Audio never leaves the device. */
+/* Client side of the accent judge: records the mic and asks the server (/api/judge) for a verdict.
+   The models (CommonAccent ECAPA + Whisper) run on the server, so players download nothing. */
 
 export type AccentId = "indian" | "african" | "scotland" | "arabic" | "us" | "australia" | "england";
 
@@ -18,98 +16,39 @@ export const ACCENT_NAMES: Record<AccentId, string> = {
 /** Probability needed for the guest's own accent. Picked from held-out tests: right accent passes ~72%, wrong ~5%. */
 export const ACCENT_PASS = 0.35;
 
-type Head = { classes: AccentId[]; mean: number[]; std: number[]; coef: number[][]; intercept: number[] };
-type OrtSession = { run(feeds: Record<string, unknown>): Promise<Record<string, { data: Float32Array }>> };
-type Ort = {
-  env: { wasm: { wasmPaths: string; numThreads: number } };
-  Tensor: new (type: string, data: Float32Array, dims: number[]) => unknown;
-  InferenceSession: { create(url: string, opts?: unknown): Promise<OrtSession> };
-};
-
 const SR = 16000;
-let loading: Promise<{ ort: Ort; session: OrtSession; head: Head }> | null = null;
 
-function loadScript(src: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if ((window as unknown as { ort?: Ort }).ort) return resolve();
-    const s = document.createElement("script");
-    s.src = src;
-    s.onload = () => resolve();
-    s.onerror = () => reject(new Error("Could not load " + src));
-    document.head.appendChild(s);
-  });
+export type AccentResult = { probs: Record<AccentId, number>; top: AccentId; transcript: string };
+
+/** Wakes the server judge so the first attempt doesn't wait for a cold start. */
+export function warmJudge() {
+  fetch("/api/judge").catch(() => {});
 }
 
-/** Starts downloading the judge (about 21 MB, cached after the first visit). */
-export function loadJudge() {
-  if (!loading) {
-    loading = (async () => {
-      await loadScript("/ort/ort.wasm.min.js");
-      const ort = (window as unknown as { ort: Ort }).ort;
-      ort.env.wasm.wasmPaths = "/ort/";
-      ort.env.wasm.numThreads = (globalThis as unknown as { crossOriginIsolated?: boolean }).crossOriginIsolated ? 2 : 1;
-      const [session, head] = await Promise.all([
-        ort.InferenceSession.create("/models/accent.int8.onnx", { executionProviders: ["wasm"] }),
-        fetch("/models/accent-head.json").then((r) => r.json() as Promise<Head>),
-      ]);
-      return { ort, session, head };
-    })();
-    loading.catch(() => {
-      loading = null;
-    });
+/** Sends one recording to the server judge. Null means there wasn't enough speech. */
+export async function judgeOnServer(pcm16k: Float32Array): Promise<AccentResult | null> {
+  const body = pcm16k.length > SR * 15 ? pcm16k.slice(0, SR * 15) : pcm16k;
+  const res = await fetch("/api/judge", { method: "POST", body: body.buffer as ArrayBuffer, headers: { "Content-Type": "application/octet-stream" } });
+  if (!res.ok) throw new Error("judge " + res.status);
+  const v = await res.json();
+  if (!v.ok) return null;
+  return v as AccentResult;
+}
+
+/** Plays a recording back (the "hear yourself" button). */
+export function playBack(pcm: Float32Array) {
+  try {
+    const ctx = new AudioContext();
+    const buf = ctx.createBuffer(1, pcm.length, SR);
+    buf.copyToChannel(Float32Array.from(pcm), 0);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(ctx.destination);
+    src.onended = () => ctx.close().catch(() => {});
+    src.start();
+  } catch {
+    /* ignore */
   }
-  return loading;
-}
-
-function softmax(z: number[]) {
-  const m = Math.max(...z);
-  const e = z.map((v) => Math.exp(v - m));
-  const s = e.reduce((a, b) => a + b, 0);
-  return e.map((v) => v / s);
-}
-
-/** Cuts leading and trailing silence. */
-export function trim(x: Float32Array): Float32Array {
-  let peak = 0;
-  for (let i = 0; i < x.length; i++) peak = Math.max(peak, Math.abs(x[i]));
-  if (peak === 0) return x;
-  const th = 0.02 * peak;
-  let a = 0;
-  let b = x.length - 1;
-  while (a < b && Math.abs(x[a]) < th) a++;
-  while (b > a && Math.abs(x[b]) < th) b--;
-  return x.subarray(a, b + 1);
-}
-
-export type AccentResult = { probs: Record<AccentId, number>; top: AccentId };
-
-/** Scores 16 kHz mono audio. Returns null when there's too little speech to judge. */
-export async function judgeAccent(pcm16k: Float32Array): Promise<AccentResult | null> {
-  const { ort, session, head } = await loadJudge();
-  const x = trim(pcm16k);
-  if (x.length < SR * 1.2) return null;
-  const L = SR * 5;
-  const starts: number[] = [];
-  if (x.length <= L * 1.2) starts.push(0);
-  else for (let s = 0; s + L <= x.length && starts.length < 3; s += L / 2) starts.push(s);
-
-  const sum = new Array(head.classes.length).fill(0);
-  for (const s of starts) {
-    const seg = x.slice(s, Math.min(x.length, s + (starts.length === 1 ? x.length : L)));
-    let peak = 0;
-    for (let i = 0; i < seg.length; i++) peak = Math.max(peak, Math.abs(seg[i]));
-    for (let i = 0; i < seg.length; i++) seg[i] = (seg[i] / (peak + 1e-6)) * 0.5;
-    const out = await session.run({ wav: new ort.Tensor("float32", seg, [1, seg.length]) });
-    const emb = Array.from(out.emb.data);
-    const raw = Array.from(out.out.data);
-    const norm = Math.sqrt(emb.reduce((a, v) => a + v * v, 0)) || 1;
-    const f = [...emb.map((v) => v / norm), ...raw].map((v, i) => (v - head.mean[i]) / head.std[i]);
-    const z = head.coef.map((w, c) => w.reduce((a, wi, i) => a + wi * f[i], head.intercept[c]));
-    softmax(z).forEach((p, c) => (sum[c] += p / starts.length));
-  }
-  const probs = Object.fromEntries(head.classes.map((c, i) => [c, sum[i]])) as Record<AccentId, number>;
-  const top = head.classes[sum.indexOf(Math.max(...sum))];
-  return { probs, top };
 }
 
 /** Records the mic at 16 kHz and stops by itself after the speaker goes quiet. */

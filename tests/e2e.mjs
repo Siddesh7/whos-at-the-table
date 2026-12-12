@@ -18,17 +18,19 @@ async function open(voice, guests, viewport = { width: 1280, height: 900 }) {
   });
   const page = await browser.newPage({ viewport });
   page.on("pageerror", (e) => fails.push("page error: " + e.message));
-  await page.addInitScript(() => {
-    window.__mode = "right";
-    class FakeRec {
-      start() {
-        const line = (document.querySelector('[data-testid="line"]')?.textContent || "").replace(/[“”]/g, "");
-        const text = window.__mode === "right" ? line : "banana pancakes are my favourite thing";
-        setTimeout(() => { const r = [{ transcript: text }]; r.isFinal = true; this.onresult?.({ resultIndex: 0, results: [r] }); this.onend?.(); }, 1500);
-      }
-      stop() {} abort() {}
+  // Accent: judged for real by the server. Words: the clips read a different paragraph, so the test
+  // swaps the server's transcript for the guest's line (or a wrong one) to isolate the accent judge.
+  page.__mode = "right";
+  await page.route("**/api/judge", async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    const response = await route.fetch();
+    const json = await response.json();
+    if (json.ok) {
+      page.__heard = json.transcript;
+      const line = (await page.textContent('[data-testid="line"]')).replace(/[“”]/g, "");
+      json.transcript = page.__mode === "right" ? line : "banana pancakes are my favourite thing";
     }
-    window.webkitSpeechRecognition = FakeRec; window.SpeechRecognition = FakeRec;
+    await route.fulfill({ response, json });
   });
   await page.goto(`${base}/?speed=4&guests=${guests}`);
   await page.click('[data-testid="start"]');
@@ -62,6 +64,7 @@ async function waitNextGuest(page, n) {
   const { browser, page } = await open("indian", "paaji,dolly");
   const v1 = await attempt(page);
   check(v1.includes("Nailed"), `Indian speaker -> Paaji: ${v1}`);
+  check(/stella/i.test(page.__heard || ""), `server Whisper transcribed the real recording: "${(page.__heard || "").slice(0, 60)}…"`);
   await page.screenshot({ path: `${shots}/a-indian-paaji.png` });
   await waitNextGuest(page, 2);
   const v2 = await attempt(page);
@@ -74,10 +77,10 @@ async function waitNextGuest(page, n) {
 // 2. A real American speaker: passes Dolly, fails Paaji three times, wrong words fail too, end screen tallies.
 {
   const { browser, page } = await open("us", "dolly,paaji");
-  await page.evaluate(() => (window.__mode = "wrong"));
+  page.__mode = "wrong";
   const w = await attempt(page);
   check(w.includes("Wrong words"), `American speaker, wrong words -> Dolly: ${w}`);
-  await page.evaluate(() => (window.__mode = "right"));
+  page.__mode = "right";
   const v1 = await attempt(page);
   check(v1.includes("Nailed"), `American speaker -> Dolly: ${v1}`);
   check((await page.textContent('[data-testid="points"]')).startsWith("70"), "second-try pass scores 70");

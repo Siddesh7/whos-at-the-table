@@ -6,9 +6,7 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "test:e2e": "node tests/e2e.mjs",
-    "prebuild": "node scripts/copy-ort.mjs",
-    "predev": "node scripts/copy-ort.mjs"
+    "test:e2e": "node tests/e2e.mjs"
   },
   "dependencies": {
     "next": "16.5.1",
